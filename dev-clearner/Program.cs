@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -7,8 +8,9 @@ using Microsoft.VisualBasic.FileIO;
 internal static class Program
 {
     private const string LogFileName = "dev-clearner.log";
+    private static readonly int MaxIoConcurrency = Math.Clamp(Environment.ProcessorCount * 2, 2, 8);
 
-    private static int Main(string[] args)
+    private static async Task<int> Main(string[] args)
     {
         try
         {
@@ -16,7 +18,7 @@ internal static class Program
             var executableDirectory = Path.GetDirectoryName(Environment.ProcessPath)
                 ?? throw new InvalidOperationException("Could not determine the executable directory.");
             var settingsPath = Path.Combine(executableDirectory, "setting.json");
-            var settings = LoadSettings(settingsPath);
+            var settings = await LoadSettingsAsync(settingsPath);
             var target = ResolveTarget(settings.Target, Path.GetDirectoryName(settingsPath)!);
 
             if (!Directory.Exists(target))
@@ -24,69 +26,30 @@ internal static class Program
 
             var includes = settings.Include.Select(CompileGlob).ToArray();
             var excludes = settings.Exclude.Select(CompileGlob).ToArray();
-            var plan = CreatePlan(target, includes, excludes);
+            var plan = await CreatePlanAsync(target, includes, excludes);
 
-            Log($"Mode: {(apply ? "APPLY" : "PREVIEW")}");
-            Log($"Target: {target}");
-
-            foreach (var directory in plan.Directories)
-                Log($"{(apply ? "MOVE TO RECYCLE BIN" : "WOULD MOVE TO RECYCLE BIN")} DIRECTORY: {directory}");
-
-            foreach (var file in plan.Files)
-                Log($"{(apply ? "MOVE TO RECYCLE BIN" : "WOULD MOVE TO RECYCLE BIN")} FILE: {file}");
-
-            foreach (var directory in plan.EmptyDirectories)
-                Log($"{(apply ? "MOVE TO RECYCLE BIN" : "WOULD MOVE TO RECYCLE BIN")} EMPTY DIRECTORY: {directory}");
+            var action = apply ? "MOVE TO RECYCLE BIN" : "WOULD MOVE TO RECYCLE BIN";
+            await LogMessagesAsync(
+                new[] { $"Mode: {(apply ? "APPLY" : "PREVIEW")}", $"Target: {target}" }
+                    .Concat(plan.Directories.Select(directory => $"{action} DIRECTORY: {directory}"))
+                    .Concat(plan.Files.Select(file => $"{action} FILE: {file}"))
+                    .Concat(plan.EmptyDirectories.Select(directory => $"{action} EMPTY DIRECTORY: {directory}")));
 
             if (apply)
             {
-                // Delete matched directories as a single operation instead of deleting
-                // every file inside them individually.
-                foreach (var directory in plan.Directories)
-                {
-                    if (Directory.Exists(directory))
-                    {
-                        FileSystem.DeleteDirectory(
-                            directory,
-                            UIOption.OnlyErrorDialogs,
-                            RecycleOption.SendToRecycleBin);
-                    }
-                }
-
-                foreach (var file in plan.Files)
-                {
-                    if (File.Exists(file))
-                    {
-                        FileSystem.DeleteFile(
-                            file,
-                            UIOption.OnlyErrorDialogs,
-                            RecycleOption.SendToRecycleBin);
-                    }
-                }
-
-                foreach (var directory in plan.EmptyDirectories)
-                {
-                    if (Directory.Exists(directory))
-                    {
-                        FileSystem.DeleteDirectory(
-                            directory,
-                            UIOption.OnlyErrorDialogs,
-                            RecycleOption.SendToRecycleBin);
-                    }
-                }
-
-                Log($"Cleanup complete. Moved {plan.Directories.Length} director(ies), {plan.Files.Length} file(s), and {plan.EmptyDirectories.Length} empty director(ies) to the Recycle Bin.");
+                await ApplyPlanAsync(plan);
+                await LogAsync($"Cleanup complete. Moved {plan.Directories.Length} director(ies), {plan.Files.Length} file(s), and {plan.EmptyDirectories.Length} empty director(ies) to the Recycle Bin.");
             }
             else
             {
-                Log($"Preview complete. {plan.Directories.Length} director(ies), {plan.Files.Length} file(s), and {plan.EmptyDirectories.Length} empty director(ies) would be moved to the Recycle Bin; no files were changed.");
+                await LogAsync($"Preview complete. {plan.Directories.Length} director(ies), {plan.Files.Length} file(s), and {plan.EmptyDirectories.Length} empty director(ies) would be moved to the Recycle Bin; no files were changed.");
             }
 
             return 0;
         }
         catch (Exception exception)
         {
-            ShowError(exception);
+            await ShowErrorAsync(exception);
             return 1;
         }
     }
@@ -102,12 +65,12 @@ internal static class Program
         throw new ArgumentException("Usage: dev-clearner.exe [--apply]. Without --apply, the utility only previews matching files and directories.");
     }
 
-    private static Settings LoadSettings(string path)
+    private static async Task<Settings> LoadSettingsAsync(string path)
     {
         if (!File.Exists(path))
             throw new FileNotFoundException($"Required settings file was not found: {path}", path);
 
-        using var document = JsonDocument.Parse(File.ReadAllText(path));
+        using var document = JsonDocument.Parse(await File.ReadAllTextAsync(path));
         if (document.RootElement.ValueKind != JsonValueKind.Object)
             throw new InvalidDataException("setting.json must contain a JSON object.");
 
@@ -212,14 +175,59 @@ internal static class Program
         return new Regex(expression.ToString(), RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
     }
 
-    private static CleanupPlan CreatePlan(string target, Regex[] includes, Regex[] excludes)
+    private static async Task<CleanupPlan> CreatePlanAsync(string target, Regex[] includes, Regex[] excludes)
     {
-        var files = new List<string>();
-        var directories = new List<string>();
-        GatherEntries(target, target, includes, excludes, files, directories);
+        var selectedFiles = new ConcurrentBag<string>();
+        var selectedDirectories = new ConcurrentBag<string>();
+        var pendingDirectories = new List<string> { target };
+        var parallelOptions = CreateParallelOptions();
 
-        var selectedFiles = files.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var selectedDirectories = directories.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        while (pendingDirectories.Count > 0)
+        {
+            var childDirectories = new ConcurrentBag<string>();
+            await Parallel.ForEachAsync(pendingDirectories, parallelOptions, (currentDirectory, cancellationToken) =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                foreach (var entry in Directory.EnumerateFileSystemEntries(currentDirectory))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var relativePath = Path.GetRelativePath(target, entry).Replace('\\', '/');
+                    var attributes = File.GetAttributes(entry);
+                    var isDirectory = (attributes & FileAttributes.Directory) != 0;
+
+                    if (isDirectory)
+                    {
+                        if (IsExcludedPath(relativePath, excludes)
+                            || (attributes & FileAttributes.ReparsePoint) != 0)
+                        {
+                            continue;
+                        }
+
+                        if (IsIncludedDirectory(relativePath, includes))
+                            selectedDirectories.Add(entry);
+                        else
+                            childDirectories.Add(entry);
+
+                        continue;
+                    }
+
+                    if (includes.Any(pattern => pattern.IsMatch(relativePath))
+                        && !IsExcludedPath(relativePath, excludes))
+                    {
+                        selectedFiles.Add(entry);
+                    }
+                }
+
+                return ValueTask.CompletedTask;
+            });
+
+            pendingDirectories = childDirectories.ToList();
+        }
+
+        var files = selectedFiles.OrderBy(path => path, StringComparer.OrdinalIgnoreCase).ToArray();
+        var directories = selectedDirectories.OrderByDescending(GetDepth).ToArray();
+        var selectedFileSet = files.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var selectedDirectorySet = directories.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var candidateDirectories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var path in files.Concat(directories))
@@ -235,64 +243,87 @@ internal static class Program
         }
 
         var removableDirectories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var directory in candidateDirectories.OrderByDescending(GetDepth))
+        foreach (var depthGroup in candidateDirectories
+                     .GroupBy(GetDepth)
+                     .OrderByDescending(group => group.Key))
         {
-            var willBeEmpty = Directory.EnumerateFileSystemEntries(directory).All(entry =>
-                selectedFiles.Contains(entry)
-                || selectedDirectories.Contains(entry)
-                || removableDirectories.Contains(entry));
+            var newlyRemovable = new ConcurrentBag<string>();
+            await Parallel.ForEachAsync(depthGroup, parallelOptions, (directory, cancellationToken) =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var willBeEmpty = Directory.EnumerateFileSystemEntries(directory).All(entry =>
+                    selectedFileSet.Contains(entry)
+                    || selectedDirectorySet.Contains(entry)
+                    || removableDirectories.Contains(entry));
 
-            if (willBeEmpty)
-                removableDirectories.Add(directory);
+                if (willBeEmpty)
+                    newlyRemovable.Add(directory);
+
+                return ValueTask.CompletedTask;
+            });
+
+            removableDirectories.UnionWith(newlyRemovable);
         }
 
         return new CleanupPlan(
-            directories.OrderByDescending(GetDepth).ToArray(),
-            files.OrderBy(path => path, StringComparer.OrdinalIgnoreCase).ToArray(),
+            directories,
+            files,
             removableDirectories.OrderByDescending(GetDepth).ToArray());
     }
 
-    private static void GatherEntries(
-        string target,
-        string currentDirectory,
-        Regex[] includes,
-        Regex[] excludes,
-        List<string> files,
-        List<string> directories)
+    private static async Task ApplyPlanAsync(CleanupPlan plan)
     {
-        foreach (var entry in Directory.EnumerateFileSystemEntries(currentDirectory))
+        var parallelOptions = CreateParallelOptions();
+        await Parallel.ForEachAsync(plan.Directories, parallelOptions, (directory, cancellationToken) =>
         {
-            var relativePath = Path.GetRelativePath(target, entry).Replace('\\', '/');
-            var attributes = File.GetAttributes(entry);
-            var isDirectory = (attributes & FileAttributes.Directory) != 0;
-            var isReparsePoint = (attributes & FileAttributes.ReparsePoint) != 0;
-
-            if (isDirectory)
+            cancellationToken.ThrowIfCancellationRequested();
+            if (Directory.Exists(directory))
             {
-                // Never follow excluded directories or reparse points (junctions/symlinks).
-                if (IsExcludedPath(relativePath, excludes) || isReparsePoint)
-                    continue;
+                FileSystem.DeleteDirectory(
+                    directory,
+                    UIOption.OnlyErrorDialogs,
+                    RecycleOption.SendToRecycleBin);
+            }
 
-                // A matching directory is the cleanup target. Select it immediately
-                // and never inspect its children; nested excludes do not override a
-                // directory that has already matched an include pattern.
-                if (IsIncludedDirectory(relativePath, includes))
+            return ValueTask.CompletedTask;
+        });
+
+        await Parallel.ForEachAsync(plan.Files, parallelOptions, (file, cancellationToken) =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (File.Exists(file))
+            {
+                FileSystem.DeleteFile(
+                    file,
+                    UIOption.OnlyErrorDialogs,
+                    RecycleOption.SendToRecycleBin);
+            }
+
+            return ValueTask.CompletedTask;
+        });
+
+        foreach (var depthGroup in plan.EmptyDirectories
+                     .GroupBy(GetDepth)
+                     .OrderByDescending(group => group.Key))
+        {
+            await Parallel.ForEachAsync(depthGroup, parallelOptions, (directory, cancellationToken) =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (Directory.Exists(directory))
                 {
-                    directories.Add(entry);
-                    continue;
+                    FileSystem.DeleteDirectory(
+                        directory,
+                        UIOption.OnlyErrorDialogs,
+                        RecycleOption.SendToRecycleBin);
                 }
 
-                GatherEntries(target, entry, includes, excludes, files, directories);
-                continue;
-            }
-
-            if (includes.Any(pattern => pattern.IsMatch(relativePath))
-                && !IsExcludedPath(relativePath, excludes))
-            {
-                files.Add(entry);
-            }
+                return ValueTask.CompletedTask;
+            });
         }
     }
+
+    private static ParallelOptions CreateParallelOptions() =>
+        new() { MaxDegreeOfParallelism = MaxIoConcurrency };
 
     private static bool IsIncludedDirectory(string relativePath, Regex[] includes) =>
         includes.Any(pattern => pattern.IsMatch(relativePath) || pattern.IsMatch(relativePath + "/"));
@@ -312,25 +343,38 @@ internal static class Program
     private static int GetDepth(string path) =>
         path.Count(character => character == Path.DirectorySeparatorChar || character == Path.AltDirectorySeparatorChar);
 
-    private static void Log(string message)
+    private static Task LogAsync(string message) =>
+        LogMessagesAsync(new[] { message });
+
+    private static async Task LogMessagesAsync(IEnumerable<string> messages)
     {
         var logDirectory = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "ProjectWorkspaceToolkit",
             "Logs");
         Directory.CreateDirectory(logDirectory);
-        File.AppendAllText(
-            Path.Combine(logDirectory, LogFileName),
-            $"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}] {message}{Environment.NewLine}",
-            new UTF8Encoding(false));
+        var logPath = Path.Combine(logDirectory, LogFileName);
+        await using var stream = new FileStream(
+            logPath,
+            FileMode.Append,
+            FileAccess.Write,
+            FileShare.Read,
+            4096,
+            FileOptions.Asynchronous);
+        await using var writer = new StreamWriter(stream, new UTF8Encoding(false));
+
+        foreach (var message in messages)
+            await writer.WriteLineAsync($"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}] {message}");
+
+        await writer.FlushAsync();
     }
 
-    private static void ShowError(Exception exception)
+    private static async Task ShowErrorAsync(Exception exception)
     {
         var message = exception.Message;
         try
         {
-            Log($"ERROR: {exception}");
+            await LogAsync($"ERROR: {exception}");
         }
         catch (Exception logException)
         {
