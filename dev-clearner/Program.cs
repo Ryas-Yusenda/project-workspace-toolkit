@@ -18,10 +18,9 @@ internal static class Program
             var settingsPath = Path.Combine(executableDirectory, "setting.json");
             var settings = LoadSettings(settingsPath);
             var target = ResolveTarget(settings.Target, Path.GetDirectoryName(settingsPath)!);
+
             if (!Directory.Exists(target))
-            {
                 throw new DirectoryNotFoundException($"Target directory does not exist: {target}");
-            }
 
             var includes = settings.Include.Select(CompileGlob).ToArray();
             var excludes = settings.Exclude.Select(CompileGlob).ToArray();
@@ -29,33 +28,58 @@ internal static class Program
 
             Log($"Mode: {(apply ? "APPLY" : "PREVIEW")}");
             Log($"Target: {target}");
+
+            foreach (var directory in plan.Directories)
+                Log($"{(apply ? "MOVE TO RECYCLE BIN" : "WOULD MOVE TO RECYCLE BIN")} DIRECTORY: {directory}");
+
             foreach (var file in plan.Files)
-            {
                 Log($"{(apply ? "MOVE TO RECYCLE BIN" : "WOULD MOVE TO RECYCLE BIN")} FILE: {file}");
-            }
+
             foreach (var directory in plan.EmptyDirectories)
-            {
                 Log($"{(apply ? "MOVE TO RECYCLE BIN" : "WOULD MOVE TO RECYCLE BIN")} EMPTY DIRECTORY: {directory}");
-            }
 
             if (apply)
             {
+                // Delete matched directories as a single operation instead of deleting
+                // every file inside them individually.
+                foreach (var directory in plan.Directories)
+                {
+                    if (Directory.Exists(directory))
+                    {
+                        FileSystem.DeleteDirectory(
+                            directory,
+                            UIOption.OnlyErrorDialogs,
+                            RecycleOption.SendToRecycleBin);
+                    }
+                }
+
                 foreach (var file in plan.Files)
                 {
-                    FileSystem.DeleteFile(file, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin);
+                    if (File.Exists(file))
+                    {
+                        FileSystem.DeleteFile(
+                            file,
+                            UIOption.OnlyErrorDialogs,
+                            RecycleOption.SendToRecycleBin);
+                    }
                 }
+
                 foreach (var directory in plan.EmptyDirectories)
                 {
                     if (Directory.Exists(directory))
                     {
-                        FileSystem.DeleteDirectory(directory, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin);
+                        FileSystem.DeleteDirectory(
+                            directory,
+                            UIOption.OnlyErrorDialogs,
+                            RecycleOption.SendToRecycleBin);
                     }
                 }
-                Log($"Cleanup complete. Moved {plan.Files.Length} file(s) and {plan.EmptyDirectories.Length} empty director(ies) to the Recycle Bin.");
+
+                Log($"Cleanup complete. Moved {plan.Directories.Length} director(ies), {plan.Files.Length} file(s), and {plan.EmptyDirectories.Length} empty director(ies) to the Recycle Bin.");
             }
             else
             {
-                Log($"Preview complete. {plan.Files.Length} file(s) and {plan.EmptyDirectories.Length} empty director(ies) would be moved to the Recycle Bin; no files were changed.");
+                Log($"Preview complete. {plan.Directories.Length} director(ies), {plan.Files.Length} file(s), and {plan.EmptyDirectories.Length} empty director(ies) would be moved to the Recycle Bin; no files were changed.");
             }
 
             return 0;
@@ -70,28 +94,22 @@ internal static class Program
     private static bool ParseArguments(string[] args)
     {
         if (args.Length == 0)
-        {
             return false;
-        }
+
         if (args.Length == 1 && string.Equals(args[0], "--apply", StringComparison.OrdinalIgnoreCase))
-        {
             return true;
-        }
-        throw new ArgumentException("Usage: dev-clearner.exe [--apply]. Without --apply, the utility only previews matching files.");
+
+        throw new ArgumentException("Usage: dev-clearner.exe [--apply]. Without --apply, the utility only previews matching files and directories.");
     }
 
     private static Settings LoadSettings(string path)
     {
         if (!File.Exists(path))
-        {
             throw new FileNotFoundException($"Required settings file was not found: {path}", path);
-        }
 
         using var document = JsonDocument.Parse(File.ReadAllText(path));
         if (document.RootElement.ValueKind != JsonValueKind.Object)
-        {
             throw new InvalidDataException("setting.json must contain a JSON object.");
-        }
 
         var root = document.RootElement;
         var target = GetRequiredString(root, "target");
@@ -108,29 +126,26 @@ internal static class Program
         {
             throw new InvalidDataException($"setting.json must contain a non-empty string property named \"{name}\".");
         }
+
         return value.GetString()!;
     }
 
     private static string[] GetRequiredPatterns(JsonElement root, string name, bool requireAtLeastOne)
     {
         if (!root.TryGetProperty(name, out var value) || value.ValueKind != JsonValueKind.Array)
-        {
             throw new InvalidDataException($"setting.json must contain an array property named \"{name}\".");
-        }
 
         var patterns = value.EnumerateArray().Select((item, index) =>
         {
             if (item.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(item.GetString()))
-            {
                 throw new InvalidDataException($"Every entry in \"{name}\" must be a non-empty string (invalid entry at index {index}).");
-            }
+
             return item.GetString()!;
         }).ToArray();
 
         if (requireAtLeastOne && patterns.Length == 0)
-        {
             throw new InvalidDataException("\"include\" must contain at least one glob pattern.");
-        }
+
         return patterns;
     }
 
@@ -141,10 +156,10 @@ internal static class Program
             ? expanded
             : Path.Combine(settingsDirectory, expanded));
         var volumeRoot = Path.GetPathRoot(fullPath);
+
         if (string.Equals(fullPath, volumeRoot, StringComparison.OrdinalIgnoreCase))
-        {
             throw new InvalidDataException("The target cannot be a drive or filesystem root.");
-        }
+
         return fullPath;
     }
 
@@ -192,6 +207,7 @@ internal static class Program
                 expression.Append(Regex.Escape(character.ToString()));
             }
         }
+
         expression.Append('$');
         return new Regex(expression.ToString(), RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
     }
@@ -199,13 +215,16 @@ internal static class Program
     private static CleanupPlan CreatePlan(string target, Regex[] includes, Regex[] excludes)
     {
         var files = new List<string>();
-        GatherEntries(target, target, includes, excludes, files);
+        var directories = new List<string>();
+        GatherEntries(target, target, includes, excludes, files, directories);
 
         var selectedFiles = files.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var selectedDirectories = directories.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var candidateDirectories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var file in files)
+
+        foreach (var path in files.Concat(directories))
         {
-            var parent = Path.GetDirectoryName(file);
+            var parent = Path.GetDirectoryName(path);
             while (parent is not null
                    && !string.Equals(parent, target, StringComparison.OrdinalIgnoreCase)
                    && IsWithinTarget(parent, target))
@@ -220,14 +239,15 @@ internal static class Program
         {
             var willBeEmpty = Directory.EnumerateFileSystemEntries(directory).All(entry =>
                 selectedFiles.Contains(entry)
-                || (Directory.Exists(entry) && removableDirectories.Contains(entry)));
+                || selectedDirectories.Contains(entry)
+                || removableDirectories.Contains(entry));
+
             if (willBeEmpty)
-            {
                 removableDirectories.Add(directory);
-            }
         }
 
         return new CleanupPlan(
+            directories.OrderByDescending(GetDepth).ToArray(),
             files.OrderBy(path => path, StringComparer.OrdinalIgnoreCase).ToArray(),
             removableDirectories.OrderByDescending(GetDepth).ToArray());
     }
@@ -237,7 +257,8 @@ internal static class Program
         string currentDirectory,
         Regex[] includes,
         Regex[] excludes,
-        List<string> files)
+        List<string> files,
+        List<string> directories)
     {
         foreach (var entry in Directory.EnumerateFileSystemEntries(currentDirectory))
         {
@@ -248,26 +269,36 @@ internal static class Program
 
             if (isDirectory)
             {
-                if (IsExcluded(relativePath, excludes)
-                    || IsExcluded(relativePath + "/", excludes)
-                    || isReparsePoint)
+                // Never follow excluded directories or reparse points (junctions/symlinks).
+                if (IsExcludedPath(relativePath, excludes) || isReparsePoint)
+                    continue;
+
+                // A matching directory is the cleanup target. Select it immediately
+                // and never inspect its children; nested excludes do not override a
+                // directory that has already matched an include pattern.
+                if (IsIncludedDirectory(relativePath, includes))
                 {
+                    directories.Add(entry);
                     continue;
                 }
-                GatherEntries(target, entry, includes, excludes, files);
+
+                GatherEntries(target, entry, includes, excludes, files, directories);
                 continue;
             }
 
             if (includes.Any(pattern => pattern.IsMatch(relativePath))
-                && !IsExcluded(relativePath, excludes))
+                && !IsExcludedPath(relativePath, excludes))
             {
                 files.Add(entry);
             }
         }
     }
 
-    private static bool IsExcluded(string relativePath, Regex[] excludes) =>
-        excludes.Any(pattern => pattern.IsMatch(relativePath));
+    private static bool IsIncludedDirectory(string relativePath, Regex[] includes) =>
+        includes.Any(pattern => pattern.IsMatch(relativePath) || pattern.IsMatch(relativePath + "/"));
+
+    private static bool IsExcludedPath(string relativePath, Regex[] excludes) =>
+        excludes.Any(pattern => pattern.IsMatch(relativePath) || pattern.IsMatch(relativePath + "/"));
 
     private static bool IsWithinTarget(string path, string target)
     {
@@ -305,6 +336,7 @@ internal static class Program
         {
             message += $"{Environment.NewLine}{Environment.NewLine}Logging also failed: {logException.Message}";
         }
+
         _ = MessageBoxW(IntPtr.Zero, message, "Dev Clearner - Error", 0x10);
     }
 
@@ -313,5 +345,5 @@ internal static class Program
 
     private sealed record Settings(string Target, string[] Include, string[] Exclude);
 
-    private sealed record CleanupPlan(string[] Files, string[] EmptyDirectories);
+    private sealed record CleanupPlan(string[] Directories, string[] Files, string[] EmptyDirectories);
 }
