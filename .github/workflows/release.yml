@@ -1,0 +1,39 @@
+name: Build and release Windows executables
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Publish single-file executables
+        run: |
+          dotnet publish workspace-tree/workspace-tree.csproj --configuration Release --runtime win-x64 --self-contained false -p:PublishSingleFile=true --output artifacts/workspace-tree
+          dotnet publish git-version/git-version.csproj --configuration Release --runtime win-x64 --self-contained false -p:PublishSingleFile=true --output artifacts/git-version
+          dotnet publish context-menu-rename/context-menu-rename.csproj --configuration Release --runtime win-x64 --self-contained false -p:PublishSingleFile=true --output artifacts/context-menu-rename
+          dotnet publish dev-clearner/dev-clearner.csproj --configuration Release --runtime win-x64 --self-contained false -p:PublishSingleFile=true --output artifacts/dev-clearner
+
+      - name: Publish all executables to the tag release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/workspace-tree/workspace-tree.exe
+            artifacts/git-version/git-version.exe
+            artifacts/context-menu-rename/context-menu-rename.exe
+            artifacts/dev-clearner/dev-clearner.exe
+            artifacts/dev-clearner/setting.json
